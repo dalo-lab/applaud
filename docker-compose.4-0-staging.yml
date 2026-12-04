@@ -1,0 +1,28 @@
+# Applaud 4.0 poller — standup/staging compose file (fieldops, 26-12-03).
+#
+# Deliberately separate from docker-compose.yml, which builds/manages the
+# OLD, currently-running "fieldops-applaud" container (reverse-engineered
+# v3 poller, serving existing-recording playback on 127.0.0.1:44471). This
+# file must never be merged into that one — operate them independently:
+#   docker compose -f docker-compose.4-0-staging.yml up -d --build
+#   docker compose -f docker-compose.4-0-staging.yml down
+#
+# New container name, new port, new config/recordings dirs — see the
+# standup report for why (folder-naming scheme changed upstream; this run
+# does not touch the production mirror or database).
+services:
+  applaud-4-0:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: fieldops-applaud-4-0-staging
+    restart: "no"
+    env_file: .env.4-0-staging
+    ports:
+      - "127.0.0.1:44472:44471"
+    volumes:
+      - ${HOME}/applaud-data/4-0-staging:/data
+      - ${HOME}/applaud-data/4-0-staging/recordings:/data/recordings
+      - ${HOME}/applaud-data/4-0-staging/config:/data/config
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
