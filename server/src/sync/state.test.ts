@@ -26,6 +26,9 @@ import {
   purgeSoftDeletedRecordingNow,
   isSyncIgnoredId,
   SOFT_DELETE_RETENTION_MS,
+  markAudioDownloaded,
+  markSummaryDownloaded,
+  markTranscriptDownloaded,
 } from "./state.js";
 import { setupTestDb, teardownTestDb } from "../test/fixtures/db.js";
 
@@ -150,6 +153,106 @@ describe("upsertFromPlaud", () => {
   it("throws when recordingsDir is not configured", () => {
     loadConfig.mockReturnValue({ ...baseConfig, recordingsDir: null });
     expect(() => upsertFromPlaud(makePlaudItem())).toThrow(/recordingsDir/);
+  });
+});
+
+describe("upsertFromPlaud — edit_time staleness signal", () => {
+  let db: Database.Database;
+
+  function rawRow(id: string) {
+    return db
+      .prepare<
+        [string],
+        {
+          edit_time: number | null;
+          metadata_refresh_pending: number;
+          summary_downloaded_at: number | null;
+          transcript_downloaded_at: number | null;
+        }
+      >(
+        "SELECT edit_time, metadata_refresh_pending, summary_downloaded_at, transcript_downloaded_at FROM recordings WHERE id = ?",
+      )
+      .get(id);
+  }
+
+  beforeEach(() => {
+    db = setupTestDb();
+    loadConfig.mockReset();
+    loadConfig.mockReturnValue(baseConfig);
+    fsMocks.renameSync.mockReset();
+    fsMocks.rmSync.mockReset();
+    fsMocks.existsSync.mockReset();
+    fsMocks.existsSync.mockReturnValue(true);
+  });
+
+  afterEach(() => {
+    teardownTestDb(db);
+  });
+
+  it("persists edit_time on initial insert", () => {
+    upsertFromPlaud(makePlaudItem({ edit_time: 1000 }));
+    expect(rawRow("abcdef0123456789")?.edit_time).toBe(1000);
+  });
+
+  it("backfills a null (pre-upgrade) edit_time without flagging a metadata refresh", () => {
+    upsertFromPlaud(makePlaudItem({ edit_time: 1000 }));
+    markAudioDownloaded("abcdef0123456789", 12345);
+    markSummaryDownloaded("abcdef0123456789");
+    markTranscriptDownloaded("abcdef0123456789", "hello");
+    // Simulate a pre-upgrade row that predates the edit_time column.
+    db.prepare("UPDATE recordings SET edit_time = NULL WHERE id = ?").run("abcdef0123456789");
+
+    upsertFromPlaud(makePlaudItem({ edit_time: 1000 }));
+
+    const row = rawRow("abcdef0123456789");
+    expect(row?.edit_time).toBe(1000);
+    expect(row?.metadata_refresh_pending).toBe(0);
+    expect(row?.summary_downloaded_at).not.toBeNull();
+    expect(row?.transcript_downloaded_at).not.toBeNull();
+  });
+
+  it("on edit_time advance for an already-downloaded recording, flags metadata refresh and clears summary_downloaded_at + transcript_downloaded_at", () => {
+    upsertFromPlaud(makePlaudItem({ edit_time: 1000 }));
+    markAudioDownloaded("abcdef0123456789", 12345);
+    markSummaryDownloaded("abcdef0123456789");
+    markTranscriptDownloaded("abcdef0123456789", "hello");
+    expect(rawRow("abcdef0123456789")?.summary_downloaded_at).not.toBeNull();
+    expect(rawRow("abcdef0123456789")?.transcript_downloaded_at).not.toBeNull();
+
+    upsertFromPlaud(makePlaudItem({ edit_time: 2000 }));
+
+    const row = rawRow("abcdef0123456789");
+    expect(row?.edit_time).toBe(2000);
+    expect(row?.metadata_refresh_pending).toBe(1);
+    expect(row?.summary_downloaded_at).toBeNull();
+    expect(row?.transcript_downloaded_at).toBeNull();
+  });
+
+  it("does not flag a metadata refresh when edit_time advances on a recording whose audio hasn't downloaded yet", () => {
+    upsertFromPlaud(makePlaudItem({ edit_time: 1000 }));
+    // No markAudioDownloaded — still mid-initial-fetch.
+
+    upsertFromPlaud(makePlaudItem({ edit_time: 2000 }));
+
+    const row = rawRow("abcdef0123456789");
+    expect(row?.edit_time).toBe(2000);
+    expect(row?.metadata_refresh_pending).toBe(0);
+    expect(row?.transcript_downloaded_at).toBeNull();
+  });
+
+  it("does nothing when edit_time is unchanged (no spurious re-fetch)", () => {
+    upsertFromPlaud(makePlaudItem({ edit_time: 1000 }));
+    markAudioDownloaded("abcdef0123456789", 12345);
+    markSummaryDownloaded("abcdef0123456789");
+    markTranscriptDownloaded("abcdef0123456789", "hello");
+
+    upsertFromPlaud(makePlaudItem({ edit_time: 1000 }));
+
+    const row = rawRow("abcdef0123456789");
+    expect(row?.edit_time).toBe(1000);
+    expect(row?.metadata_refresh_pending).toBe(0);
+    expect(row?.summary_downloaded_at).not.toBeNull();
+    expect(row?.transcript_downloaded_at).not.toBeNull();
   });
 });
 

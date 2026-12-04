@@ -28,6 +28,7 @@ function assetWorkWhereSql(): string {
          OR (is_trash = 0 AND (
               transcript_downloaded_at IS NULL
               OR (summary_downloaded_at IS NULL AND plaud_is_summary = 1)
+              OR metadata_refresh_pending = 1
             ))
        )`;
 }
@@ -72,6 +73,35 @@ export function upsertFromPlaud(item: PlaudRawRecording): RecordingRow {
     if (existing.is_trash !== trashVal || existing.plaud_is_summary !== summVal) {
       db.prepare("UPDATE recordings SET is_trash = ?, plaud_is_summary = ? WHERE id = ?").run(trashVal, summVal, item.id);
     }
+
+    // Plaud sends edit_time on every list item; the mirror used to discard
+    // it, so an upstream title/summary/transcript edit on a recording we'd
+    // already fully downloaded was never picked back up. A null known
+    // edit_time means this is the first poll to see the column (pre-upgrade
+    // row) — backfill only, not a change, or every existing recording would
+    // spuriously re-fetch on upgrade.
+    //
+    // Transcript is included in this invalidation (Knox, 26-07-13 — supersedes
+    // the earlier Phase A/B staleness ruling that deliberately excluded it).
+    // Option 0 ("Plaud wins unconditionally", ratified 26-07-12) means a
+    // Plaud-side edit is meant to overwrite a matching FieldOps-side
+    // correction, archived not erased. One edit signal invalidates
+    // metadata + summary + transcript together so they all re-fetch in the
+    // same poll cycle — not three separate triggers.
+    if (existing.edit_time == null) {
+      db.prepare("UPDATE recordings SET edit_time = ? WHERE id = ?").run(item.edit_time, item.id);
+    } else if (item.edit_time > existing.edit_time) {
+      const alreadyDownloaded = existing.audio_downloaded_at != null ? 1 : 0;
+      db.prepare(
+        `UPDATE recordings
+           SET edit_time = ?,
+               metadata_refresh_pending = ?,
+               summary_downloaded_at = CASE WHEN ? THEN NULL ELSE summary_downloaded_at END,
+               transcript_downloaded_at = CASE WHEN ? THEN NULL ELSE transcript_downloaded_at END
+         WHERE id = ?`,
+      ).run(item.edit_time, alreadyDownloaded, alreadyDownloaded, alreadyDownloaded, item.id);
+    }
+
     return rowToRecording(
       db.prepare<[string], RecordingDbRow>("SELECT * FROM recordings WHERE id = ?").get(item.id)!,
     );
@@ -88,8 +118,8 @@ export function upsertFromPlaud(item: PlaudRawRecording): RecordingRow {
       folder, audio_path, transcript_path, summary_path, metadata_path,
       audio_downloaded_at, transcript_downloaded_at, webhook_audio_fired_at,
       webhook_transcript_fired_at, is_trash, last_error, metadata_json,
-      user_deleted_at, user_purge_at, plaud_is_summary, summary_downloaded_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, ?, NULL, NULL, NULL, NULL, ?, NULL)`,
+      user_deleted_at, user_purge_at, plaud_is_summary, summary_downloaded_at, edit_time
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, ?, NULL, NULL, NULL, NULL, ?, NULL, ?)`,
   ).run(
     item.id,
     item.filename,
@@ -105,6 +135,7 @@ export function upsertFromPlaud(item: PlaudRawRecording): RecordingRow {
     paths.metadataPath,
     item.is_trash ? 1 : 0,
     item.is_summary ? 1 : 0,
+    item.edit_time,
   );
 
   return rowToRecording(
@@ -174,6 +205,11 @@ export function markSummaryDownloaded(id: string): void {
   getDb()
     .prepare("UPDATE recordings SET summary_downloaded_at = ?, last_error = NULL WHERE id = ?")
     .run(Date.now(), id);
+}
+
+/** Clears the flag set by upsertFromPlaud once the Fetch phase has attempted a metadata.json refresh. */
+export function clearMetadataRefreshPending(id: string): void {
+  getDb().prepare("UPDATE recordings SET metadata_refresh_pending = 0 WHERE id = ?").run(id);
 }
 
 export function markWebhookFired(id: string, event: "audio_ready" | "transcript_ready"): void {

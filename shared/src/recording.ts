@@ -64,6 +64,15 @@ export interface RecordingRow {
   userPurgeAt: number | null;
   /** Last-seen Plaud `is_summary` from list API (drives summary backfill). */
   plaudIsSummary: boolean;
+  /** Last-seen Plaud `edit_time` from list API. Null until backfilled by a poll post-upgrade. */
+  editTime: number | null;
+  /**
+   * Set when Plaud's `edit_time` advanced past what we last saw for a
+   * recording we'd already fully downloaded. Drives the Fetch phase to
+   * refresh metadata.json (title) even when transcript/summary don't
+   * otherwise need work. Cleared once the refresh is attempted.
+   */
+  metadataRefreshPending: boolean;
 }
 
 export interface RecordingDetail extends RecordingRow {

@@ -29,6 +29,7 @@ import {
   PLAUD_TRASH_ASSET_PROBE_MANUAL_SYNC_LIMIT,
   clearError,
   resetPlaudTrashAssetProbeTimestamps,
+  clearMetadataRefreshPending,
 } from "./state.js";
 import { ensureRecordingFolder } from "./layout.js";
 import { fireWebhookForRecording } from "../webhook/post.js";
@@ -256,6 +257,21 @@ class Poller {
         recordError(row.id, msg);
         emit("error", { recordingId: row.id, message: msg });
       }
+    } else if (row.metadataRefreshPending) {
+      // Upstream edit landed (edit_time advanced) after we'd already fully
+      // downloaded this recording. metadata.json is the only asset we can
+      // refresh independent of transcript/summary state, so it's handled
+      // here rather than in tryTranscriptAndSummary below — keeps the
+      // "Sync Title" button (and FieldOps' title display) current even for
+      // a title-only edit on a recording with no AI summary. Best-effort,
+      // same as the first-download metadata fetch above.
+      try {
+        const detail = await getFileDetail(row.id);
+        writeFileSync(paths.metadataPath, JSON.stringify(detail, null, 2));
+      } catch (err) {
+        logger.warn({ err, id: row.id }, "metadata refresh failed (non-fatal)");
+      }
+      clearMetadataRefreshPending(row.id);
     }
 
     const wantSummary = !row.summaryDownloadedAt && row.plaudIsSummary;
@@ -343,10 +359,15 @@ class Poller {
       }
     }
 
-    // transcript_ready fires only on a null→set transition; summary-only
-    // backfills don't refire the webhook.
-    if (wroteTranscript) {
-      emit("recording_downloaded", { recordingId: row.id });
+    // transcript_ready fires on a transcript null→set transition, and also
+    // when a summary is (re)written — including a transcript and/or
+    // summary refresh triggered by an upstream edit_time advance on an
+    // already-downloaded recording (see upsertFromPlaud, which nulls both
+    // transcript_downloaded_at and summary_downloaded_at together on that
+    // signal). Downstream consumers already treat this event as
+    // "transcript+summary content available/updated".
+    if (wroteTranscript || wroteSummary) {
+      if (wroteTranscript) emit("recording_downloaded", { recordingId: row.id });
       const fresh = getRecordingById(row.id);
       if (fresh) {
         const fired = await fireWebhookForRecording("transcript_ready", fresh);

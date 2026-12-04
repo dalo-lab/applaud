@@ -166,6 +166,26 @@ function migrate(d: Database.Database): void {
   } catch {
     /* exists */
   }
+
+  // v5: persist Plaud's edit_time change signal (was fetched on every poll
+  // and discarded — meant an upstream title/summary edit on an
+  // already-downloaded recording was never picked back up). Null on existing
+  // rows until the next poll backfills it; a null-to-value transition is
+  // treated as a backfill, not a change (see upsertFromPlaud).
+  try {
+    d.exec("ALTER TABLE recordings ADD COLUMN edit_time INTEGER");
+  } catch {
+    /* exists */
+  }
+  // Set by upsertFromPlaud when edit_time advances on a recording we'd
+  // already downloaded; tells the Fetch phase to refresh metadata.json even
+  // when transcript/summary don't independently need work (e.g. title-only
+  // edit on a recording with no AI summary).
+  try {
+    d.exec("ALTER TABLE recordings ADD COLUMN metadata_refresh_pending INTEGER NOT NULL DEFAULT 0");
+  } catch {
+    /* exists */
+  }
 }
 
 function statusOf(row: RecordingDbRow): RecordingStatus {
@@ -201,6 +221,8 @@ interface RecordingDbRow {
   user_purge_at: number | null;
   plaud_is_summary: number;
   trash_asset_probe_at: number | null;
+  edit_time: number | null;
+  metadata_refresh_pending: number;
 }
 
 export function rowToRecording(row: RecordingDbRow): RecordingRow {
@@ -228,6 +250,8 @@ export function rowToRecording(row: RecordingDbRow): RecordingRow {
     userDeletedAt: row.user_deleted_at ?? null,
     userPurgeAt: row.user_purge_at ?? null,
     plaudIsSummary: (row.plaud_is_summary ?? 0) === 1,
+    editTime: row.edit_time ?? null,
+    metadataRefreshPending: (row.metadata_refresh_pending ?? 0) === 1,
   };
 }
 
