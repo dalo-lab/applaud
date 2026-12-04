@@ -1,54 +1,68 @@
 import { useState, useEffect } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { api } from "../api.js";
-
-function formatRelative(ts: number | null): string {
-  if (!ts) return "never";
-  const diff = Date.now() - ts;
-  if (diff < 10_000) return "just now";
-  if (diff < 60_000) return `${Math.floor(diff / 1000)}s ago`;
-  if (diff < 3_600_000) return `${Math.floor(diff / 60_000)}m ago`;
-  return `${Math.floor(diff / 3_600_000)}h ago`;
-}
-
-function daysUntil(epochSec: number): number {
-  return Math.max(0, Math.ceil((epochSec * 1000 - Date.now()) / (1000 * 60 * 60 * 24)));
-}
+import { api, setLanToken as persistLanToken } from "../api.js";
+import { useToast } from "../components/Toast.js";
+import { useConfirm } from "../components/ConfirmDialog.js";
+import { ResultCard } from "../components/ResultCard.js";
+import { WebhookDeliveries } from "../components/WebhookDeliveries.js";
+import { AuthStep } from "./setup/AuthStep.js";
+import { formatRelative, daysUntil } from "../lib/format.js";
 
 export function Settings(): JSX.Element {
   const qc = useQueryClient();
+  const toast = useToast();
+  const confirm = useConfirm();
   const cfg = useQuery({ queryKey: ["config"], queryFn: api.config });
+  // No refetchInterval here: the always-mounted SyncStatusBadge polls this
+  // same query key (10s + SSE invalidation), so Settings just observes the
+  // shared cache instead of adding a second, faster poll loop.
   const syncStatus = useQuery({
     queryKey: ["sync-status"],
     queryFn: api.syncStatus,
-    refetchInterval: 5000,
   });
 
   const [webhookUrl, setWebhookUrl] = useState("");
+  const [publicBaseUrl, setPublicBaseUrl] = useState("");
   const [webhookSecret, setWebhookSecret] = useState("");
   const [secretExists, setSecretExists] = useState(false);
   const [secretTouched, setSecretTouched] = useState(false);
   const [showSecret, setShowSecret] = useState(false);
   const [pollMinutes, setPollMinutes] = useState(10);
-  const [importPlaudDeleted, setImportPlaudDeleted] = useState(false);
+  const [historyDays, setHistoryDays] = useState(30);
+  const [lanTokenInput, setLanTokenInput] = useState("");
+  const [lanTokenExists, setLanTokenExists] = useState(false);
+  const [lanTokenTouched, setLanTokenTouched] = useState(false);
+  const [showLanToken, setShowLanToken] = useState(false);
   const [dirty, setDirty] = useState(false);
   const [saving, setSaving] = useState(false);
   const [testResult, setTestResult] = useState<null | { ok: boolean; message: string }>(null);
   const [clearIgnoreBusy, setClearIgnoreBusy] = useState(false);
   const [clearIgnoreMsg, setClearIgnoreMsg] = useState<null | { ok: boolean; text: string }>(null);
+  // Mounted only on demand: opening it starts a fresh Plaud sign-in.
+  const [reconnecting, setReconnecting] = useState(false);
 
+  // Sync the form from the server config — but never on top of unsaved edits.
+  // The `["config"]` query is kept alive by the always-mounted sync badge and
+  // is invalidated by several mutations, so a background refetch lands at
+  // arbitrary times; without the `dirty` guard it silently wipes whatever the
+  // user is typing. Saving clears `dirty`, which re-runs this and picks up the
+  // freshly persisted values.
   useEffect(() => {
-    if (!cfg.data) return;
+    if (!cfg.data || dirty) return;
     const c = cfg.data.config;
     setWebhookUrl(c.webhook?.url ?? "");
+    setPublicBaseUrl(c.publicBaseUrl ?? "");
     setSecretExists(Boolean(c.webhook?.secret));
     setWebhookSecret("");
     setSecretTouched(false);
     setShowSecret(false);
     setPollMinutes(c.pollIntervalMinutes);
-    setImportPlaudDeleted(c.importPlaudDeleted ?? false);
-    setDirty(false);
-  }, [cfg.data]);
+    setHistoryDays(c.historyDays);
+    setLanTokenExists(Boolean(c.lanToken));
+    setLanTokenInput("");
+    setLanTokenTouched(false);
+    setShowLanToken(false);
+  }, [cfg.data, dirty]);
 
   if (cfg.isLoading) return <p className="text-on-surface-variant">loading…</p>;
   const c = cfg.data?.config;
@@ -68,13 +82,23 @@ export function Settings(): JSX.Element {
         : null;
       await api.updateConfig({
         webhook,
+        publicBaseUrl: publicBaseUrl.trim() || null,
         pollIntervalMinutes: pollMinutes,
-        importPlaudDeleted,
+        historyDays,
+        ...(lanTokenTouched ? { lanToken: lanTokenInput } : {}),
       });
+      if (lanTokenTouched) {
+        // Keep this browser working immediately — once set, the server
+        // requires the token on every request, including the next reload.
+        persistLanToken(lanTokenInput.length > 0 ? lanTokenInput : null);
+      }
       await qc.invalidateQueries({ queryKey: ["config"] });
       await qc.invalidateQueries({ queryKey: ["recordings"] });
       await qc.invalidateQueries({ queryKey: ["sync-status"] });
       setDirty(false);
+      toast.success("Settings saved.");
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : String(err));
     } finally {
       setSaving(false);
     }
@@ -97,6 +121,23 @@ export function Settings(): JSX.Element {
     setDirty(true);
   };
 
+  const generateLanToken = (): void => {
+    const bytes = new Uint8Array(24);
+    crypto.getRandomValues(bytes);
+    const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+    setLanTokenInput(hex);
+    setShowLanToken(true);
+    setLanTokenTouched(true);
+    setDirty(true);
+  };
+
+  const clearLanToken = (): void => {
+    setLanTokenInput("");
+    setLanTokenExists(false);
+    setLanTokenTouched(true);
+    setDirty(true);
+  };
+
   const test = async (): Promise<void> => {
     setTestResult(null);
     try {
@@ -115,8 +156,19 @@ export function Settings(): JSX.Element {
     }
   };
 
+  const onReconnected = async (): Promise<void> => {
+    setReconnecting(false);
+    // The server kicks off a sync as soon as it accepts the new session.
+    await qc.invalidateQueries({ queryKey: ["config"] });
+    await qc.invalidateQueries({ queryKey: ["sync-status"] });
+    toast.success("Plaud account reconnected — syncing now.");
+  };
+
   const s = syncStatus.data;
   const isHealthy = s && !s.authRequired && !s.lastError;
+  // The access token renews itself; the refresh token's expiry is when a new sign-in is needed.
+  const expiresInDays = c.refreshTokenExp ? daysUntil(c.refreshTokenExp) : null;
+  const installedLabel = c.installedAt ? new Date(c.installedAt).toLocaleDateString() : "setup";
 
   return (
     <div className="max-w-[48rem] mx-auto space-y-8">
@@ -130,9 +182,22 @@ export function Settings(): JSX.Element {
       <section className="bg-surface-container-low rounded-xl p-8 transition-all hover:bg-surface-container">
         <div className="flex flex-col md:flex-row justify-between items-start md:items-center gap-6">
           <div className="space-y-3">
+            {/* Icon + label, not just a colored dot: the shape carries the
+                state for anyone who can't distinguish the green/red fill. */}
             <div className="flex items-center gap-2">
-              <div className={`w-2.5 h-2.5 rounded-full ${isHealthy ? "bg-secondary shadow-[0_0_8px_rgba(157,223,46,0.4)]" : "bg-error shadow-[0_0_8px_rgba(255,180,171,0.4)]"}`} />
-              <span className="font-label text-xs font-bold tracking-widest uppercase text-secondary">
+              {isHealthy ? (
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" className="text-secondary shrink-0" aria-hidden="true">
+                  <circle cx="12" cy="12" r="10" />
+                  <polyline points="8 12.5 11 15.5 16 9" />
+                </svg>
+              ) : (
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" className="text-error shrink-0" aria-hidden="true">
+                  <path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z" />
+                  <line x1="12" y1="9" x2="12" y2="13" />
+                  <line x1="12" y1="17" x2="12.01" y2="17" />
+                </svg>
+              )}
+              <span className={`font-label text-xs font-bold tracking-widest uppercase ${isHealthy ? "text-secondary" : "text-error"}`}>
                 {isHealthy ? "All systems operational" : s?.authRequired ? "Auth required" : "Error detected"}
               </span>
             </div>
@@ -177,27 +242,26 @@ export function Settings(): JSX.Element {
           className="px-4 py-2 rounded-lg border border-error/30 text-error text-sm font-semibold hover:bg-error/10 transition-colors"
           disabled={clearIgnoreBusy}
           onClick={() => {
-            if (
-              !confirm(
-                "Clear the purged-recording blocklist? Previously purged Plaud ids may be downloaded again on the next sync.",
-              )
-            ) {
-              return;
-            }
-            setClearIgnoreBusy(true);
-            setClearIgnoreMsg(null);
-            void api
-              .clearSyncIgnore()
-              .then((r) => {
-                setClearIgnoreMsg({ ok: true, text: `Cleared ${r.cleared} blocked id(s).` });
-                void qc.invalidateQueries({ queryKey: ["sync-blocklist"] });
-              })
-              .catch((err) => {
-                setClearIgnoreMsg({ ok: false, text: err instanceof Error ? err.message : String(err) });
-              })
-              .finally(() => {
-                setClearIgnoreBusy(false);
+            void (async () => {
+              const ok = await confirm({
+                title: "Clear the purged-recording blocklist?",
+                message: "Previously purged Plaud ids may be downloaded again on the next sync.",
+                confirmLabel: "Clear blocklist",
+                destructive: true,
               });
+              if (!ok) return;
+              setClearIgnoreBusy(true);
+              setClearIgnoreMsg(null);
+              try {
+                const r = await api.clearSyncIgnore();
+                setClearIgnoreMsg({ ok: true, text: `Cleared ${r.cleared} blocked id(s).` });
+                await qc.invalidateQueries({ queryKey: ["sync-blocklist"] });
+              } catch (err) {
+                setClearIgnoreMsg({ ok: false, text: err instanceof Error ? err.message : String(err) });
+              } finally {
+                setClearIgnoreBusy(false);
+              }
+            })();
           }}
         >
           {clearIgnoreBusy ? "Clearing…" : "Clear purged recording blocklist"}
@@ -213,6 +277,11 @@ export function Settings(): JSX.Element {
           </svg>
           <h2 className="text-xl font-bold text-on-surface">Account Details</h2>
         </div>
+        {s?.authRequired && !reconnecting && (
+          <p className="text-sm font-semibold text-error bg-error/10 border border-error/30 rounded-lg px-3 py-2">
+            Plaud rejected the saved session, so syncing is paused. Reconnect your account to resume.
+          </p>
+        )}
         <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
           <div className="space-y-2">
             <label className="font-label text-xs font-semibold text-on-surface-variant uppercase tracking-wider">Email Address</label>
@@ -221,14 +290,32 @@ export function Settings(): JSX.Element {
             </div>
           </div>
           <div className="space-y-2">
-            <label className="font-label text-xs font-semibold text-on-surface-variant uppercase tracking-wider">Token Expiration</label>
+            <label className="font-label text-xs font-semibold text-on-surface-variant uppercase tracking-wider">Sign-in Renewal</label>
             <div className="bg-surface-container-highest/50 border border-outline-variant/20 rounded-lg p-4 flex items-center justify-between">
               <span className="text-sm text-on-surface">
-                {c.tokenExp ? `Expires in ${daysUntil(c.tokenExp)} days` : "—"}
+                {expiresInDays === null || expiresInDays > 2
+                  ? "Renews automatically while Applaud runs at least weekly"
+                  : expiresInDays > 0
+                    ? `Not renewed recently: sign in again within ${expiresInDays} days`
+                    : "Expired: sign in again"}
               </span>
             </div>
           </div>
         </div>
+        {reconnecting ? (
+          <div className="rounded-xl bg-surface-container-low p-6 space-y-2">
+            <h3 className="text-base font-bold text-on-surface">Reconnect Plaud</h3>
+            <AuthStep variant="reconnect" onNext={() => void onReconnected()} onBack={() => setReconnecting(false)} />
+          </div>
+        ) : (
+          <button
+            type="button"
+            className={s?.authRequired ? "btn-primary px-4 py-2 text-sm" : "btn-ghost px-4 py-2 text-sm"}
+            onClick={() => setReconnecting(true)}
+          >
+            Reconnect Plaud account
+          </button>
+        )}
         <div className="space-y-2">
           <label className="font-label text-xs font-semibold text-on-surface-variant uppercase tracking-wider">Local Storage Path</label>
           <div className="relative">
@@ -241,6 +328,77 @@ export function Settings(): JSX.Element {
               </svg>
             </div>
           </div>
+        </div>
+      </section>
+
+      {/* LAN access token */}
+      <section className="card p-8 space-y-6">
+        <div className="flex items-center gap-3">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className="text-primary">
+            <rect x="3" y="11" width="18" height="11" rx="2" ry="2" /><path d="M7 11V7a5 5 0 0 1 10 0v4" />
+          </svg>
+          <h2 className="text-xl font-bold text-on-surface">LAN Access</h2>
+        </div>
+        <p className="text-sm text-on-surface-variant max-w-prose">
+          By default Applaud only listens on this machine. If you access it from other devices on your network (or run it
+          in Docker, which listens on all interfaces), set a token here to require it on every request. Leave blank to
+          keep the current setup unauthenticated.
+        </p>
+        <div className="space-y-2">
+          <label className="font-label text-xs font-semibold text-on-surface-variant uppercase tracking-wider">
+            Access token (optional)
+          </label>
+          <div className="flex gap-3">
+            <input
+              className="input py-3 border-transparent font-mono"
+              type={showLanToken ? "text" : "password"}
+              placeholder={lanTokenExists ? "Leave empty to keep current token" : "Paste a token or click Generate"}
+              value={lanTokenInput}
+              onChange={(e) => {
+                setLanTokenInput(e.target.value);
+                setLanTokenTouched(true);
+                setDirty(true);
+              }}
+              autoComplete="off"
+              spellCheck={false}
+            />
+            <button
+              type="button"
+              className="px-4 py-3 rounded-lg border border-outline-variant/30 text-on-surface text-sm font-semibold hover:bg-surface-container-highest transition-colors"
+              onClick={() => setShowLanToken((v) => !v)}
+              disabled={!lanTokenInput}
+            >
+              {showLanToken ? "Hide" : "Show"}
+            </button>
+            <button
+              type="button"
+              className="px-4 py-3 rounded-lg border border-primary/30 text-primary text-sm font-semibold hover:bg-primary/10 transition-colors"
+              onClick={generateLanToken}
+            >
+              Generate
+            </button>
+            {lanTokenExists && lanTokenInput.length === 0 && (
+              <button
+                type="button"
+                className="px-4 py-3 rounded-lg border border-error/30 text-error text-sm font-semibold hover:bg-error/10 transition-colors"
+                onClick={clearLanToken}
+              >
+                Clear
+              </button>
+            )}
+          </div>
+          {lanTokenTouched && lanTokenInput.length > 0 && (
+            <p className="text-xs font-semibold text-tertiary bg-tertiary/10 border border-tertiary/30 rounded-lg px-3 py-2">
+              Click <strong>Save Settings</strong> to apply. Then share{" "}
+              <span className="font-mono break-all">{`${window.location.origin}/?token=${lanTokenInput}`}</span> with
+              other devices — opening that link saves the token in their browser automatically.
+            </p>
+          )}
+          {lanTokenTouched && lanTokenInput.length === 0 && (
+            <p className="text-xs font-semibold text-tertiary bg-tertiary/10 border border-tertiary/30 rounded-lg px-3 py-2">
+              Click <strong>Save Settings</strong> to apply — this will remove the access requirement.
+            </p>
+          )}
         </div>
       </section>
 
@@ -331,38 +489,45 @@ export function Settings(): JSX.Element {
               (HMAC-SHA256 of the raw body). See the README for receiver verification snippets.
             </p>
           </div>
-          {testResult && (
-            <div
-              className={`rounded-lg p-4 flex items-center gap-3 ${
-                testResult.ok
-                  ? "bg-secondary/10 border border-secondary/20"
-                  : "bg-error/10 border border-error/20"
-              }`}
+          <div className="space-y-2">
+            <label
+              htmlFor="public-base-url"
+              className="font-label text-xs font-semibold text-on-surface-variant uppercase tracking-wider"
             >
-              {testResult.ok ? (
-                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className="text-secondary flex-shrink-0">
-                  <path d="M22 11.08V12a10 10 0 1 1-5.93-9.14" />
-                  <polyline points="22 4 12 14.01 9 11.01" />
-                </svg>
-              ) : (
-                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className="text-error flex-shrink-0">
-                  <circle cx="12" cy="12" r="10" />
-                  <line x1="15" y1="9" x2="9" y2="15" />
-                  <line x1="9" y1="9" x2="15" y2="15" />
-                </svg>
-              )}
-              <div>
-                <p className={`font-bold text-sm ${testResult.ok ? "text-secondary" : "text-error"}`}>
-                  {testResult.ok ? "Connection Success" : "Connection Failed"}
-                </p>
-                <p className={`text-xs ${testResult.ok ? "text-secondary/70" : "text-error/70"}`}>
-                  {testResult.message}
-                </p>
-              </div>
-            </div>
+              Public URL of this Applaud (optional)
+            </label>
+            <input
+              id="public-base-url"
+              className="input py-3 border-transparent font-mono"
+              type="url"
+              placeholder={`e.g. http://192.168.1.20:${c.bind.port} or https://applaud.example.com`}
+              value={publicBaseUrl}
+              onChange={(e) => {
+                setPublicBaseUrl(e.target.value);
+                setDirty(true);
+              }}
+              autoComplete="off"
+              spellCheck={false}
+            />
+            <p className="text-xs text-on-surface-variant">
+              Webhook payloads link to the audio, transcript, and summary under this address so your receiver can
+              download them. Leave empty to use <span className="font-mono">http://{c.bind.host}:{c.bind.port}</span>,
+              which only works for receivers on this machine. When a LAN access token is set, each link carries a
+              read-only ticket for that one recording that expires after 7 days — the token itself is never sent.
+            </p>
+          </div>
+          {testResult && (
+            <ResultCard
+              ok={testResult.ok}
+              title={testResult.ok ? "Connection Success" : "Connection Failed"}
+              detail={testResult.message}
+            />
           )}
         </div>
       </section>
+
+      {/* Webhook delivery log */}
+      <WebhookDeliveries />
 
       {/* Poll Interval */}
       <section className="card p-8 space-y-6">
@@ -402,24 +567,28 @@ export function Settings(): JSX.Element {
         </div>
       </section>
 
-      {/* Plaud import option (saved with Save Settings) */}
+      {/* History window (saved with Save Settings) */}
       <section className="card p-8 space-y-4">
-        <h2 className="text-xl font-bold text-on-surface">Plaud library</h2>
+        <h2 className="text-xl font-bold text-on-surface">History window</h2>
         <p className="text-sm text-on-surface-variant max-w-prose">
-          By default only files that are still active in Plaud are listed and synced. Enable the option below to also
-          download and show items you deleted in the Plaud app (they appear with the trash badge on the recordings list).
+          Applaud downloads every recording from this many days before {installedLabel} onwards. Older recordings are
+          listed with their details only; choose Download on one to fetch it. Raising the number downloads the newly
+          covered recordings straight away. Lowering it never deletes anything already downloaded.
         </p>
-        <label className="flex items-start gap-3 cursor-pointer select-none">
+        <label className="flex items-center gap-3">
           <input
-            type="checkbox"
-            className="mt-0.5 h-4 w-4 rounded border-outline-variant text-primary focus:ring-primary shrink-0"
-            checked={importPlaudDeleted}
+            type="number"
+            min={0}
+            max={3650}
+            className="w-28 bg-surface-container-highest/50 border-0 rounded-lg p-3 text-sm text-on-surface focus:ring-2 focus:ring-primary/40 focus:outline-none"
+            value={historyDays}
             onChange={(e) => {
-              setImportPlaudDeleted(e.target.checked);
+              const n = Math.max(0, Math.min(3650, Math.floor(Number(e.target.value) || 0)));
+              setHistoryDays(n);
               setDirty(true);
             }}
           />
-          <span className="text-sm font-medium text-on-surface">Import recordings deleted in Plaud</span>
+          <span className="text-sm text-on-surface">days of history</span>
         </label>
       </section>
 
@@ -434,6 +603,9 @@ export function Settings(): JSX.Element {
         </button>
         <p className="mt-4 font-label text-[10px] text-on-surface-variant uppercase tracking-[0.15em]">
           Changes take effect immediately on local engine.
+        </p>
+        <p className="mt-2 font-label text-[10px] text-on-surface-variant uppercase tracking-[0.15em]">
+          Applaud v{__APP_VERSION__}
         </p>
       </footer>
     </div>

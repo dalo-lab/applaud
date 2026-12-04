@@ -1,34 +1,38 @@
 import { renameSync, existsSync, rmSync } from "node:fs";
 import path from "node:path";
-import type { RecordingRow, PlaudRawRecording } from "@applaud/shared";
+import type { RecordingRow, RecordingsSort } from "@applaud/shared";
 import { getDb, rowToRecording, type RecordingDbRow } from "../db.js";
-import { folderName, recordingPaths } from "./layout.js";
+import { folderName } from "./layout.js";
+import { historyWindowStart } from "./window.js";
 import { loadConfig } from "../config.js";
 import { logger } from "../logger.js";
 import { emit } from "./events.js";
+import {
+  SOFT_DELETE_RETENTION_MS,
+  RECORDINGS_LIST_MAX_LIMIT,
+  WEBHOOK_REDRIVE_BASE_DELAY_MS,
+  WEBHOOK_REDRIVE_MAX_DELAY_MS,
+  WEBHOOK_REDRIVE_MAX_ATTEMPTS,
+} from "../constants.js";
 
-/** Soft-deleted recordings are purged from disk and DB after this delay. */
-export const SOFT_DELETE_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
+export { SOFT_DELETE_RETENTION_MS };
 
 function mainListWhereSql(): string {
-  if (loadConfig().importPlaudDeleted) {
-    return "user_deleted_at IS NULL";
-  }
-  return "user_deleted_at IS NULL AND is_trash = 0";
+  return "user_deleted_at IS NULL";
 }
 
-/** Rows that still need cloud asset work (used by the poller). */
+/**
+ * Rows that still need asset work (used by the poller): inside the history
+ * window or explicitly requested, and missing audio, or missing a transcript
+ * or summary Plaud may still produce (`plaud_is_trans` / `plaud_is_summary`).
+ */
 function assetWorkWhereSql(): string {
-  const cfg = loadConfig();
-  const trashOk = cfg.importPlaudDeleted ? "" : " AND is_trash = 0";
-  // Plaud-trashed files (is_trash=1): only sync audio when import is enabled — never transcript/summary.
-  return `user_deleted_at IS NULL${trashOk}
+  return `user_deleted_at IS NULL
+       AND (start_time >= @windowStart OR download_requested_at IS NOT NULL)
        AND (
          audio_downloaded_at IS NULL
-         OR (is_trash = 0 AND (
-              transcript_downloaded_at IS NULL
-              OR (summary_downloaded_at IS NULL AND plaud_is_summary = 1)
-            ))
+         OR (transcript_downloaded_at IS NULL AND plaud_is_trans = 1)
+         OR (summary_downloaded_at IS NULL AND plaud_is_summary = 1)
        )`;
 }
 
@@ -58,19 +62,29 @@ export function listSyncIgnoreRows(): SyncBlocklistRow[] {
   return rows.map((r) => ({ id: r.id, ignoredAt: r.ignored_at }));
 }
 
-export function upsertFromPlaud(item: PlaudRawRecording): RecordingRow {
+/** A recording as listed by Plaud, normalised for storage. */
+export interface PlaudRecordingMeta {
+  id: string;
+  filename: string;
+  startTime: number;
+  durationMs: number;
+  serialNumber: string;
+}
+
+/**
+ * Insert a newly listed recording, or apply a rename to a known one. New rows
+ * assume Plaud will produce a transcript and summary (the list carries no such
+ * flags); the poller corrects that once it has seen the full record.
+ */
+export function upsertFromPlaud(item: PlaudRecordingMeta): RecordingRow {
   const db = getDb();
   const existing = db
     .prepare<[string], RecordingDbRow>("SELECT * FROM recordings WHERE id = ?")
     .get(item.id);
+
   if (existing) {
     if (existing.filename !== item.filename) {
       renameRecordingFolder(existing, item.filename);
-    }
-    const trashVal = item.is_trash ? 1 : 0;
-    const summVal = item.is_summary ? 1 : 0;
-    if (existing.is_trash !== trashVal || existing.plaud_is_summary !== summVal) {
-      db.prepare("UPDATE recordings SET is_trash = ?, plaud_is_summary = ? WHERE id = ?").run(trashVal, summVal, item.id);
     }
     return rowToRecording(
       db.prepare<[string], RecordingDbRow>("SELECT * FROM recordings WHERE id = ?").get(item.id)!,
@@ -79,32 +93,21 @@ export function upsertFromPlaud(item: PlaudRawRecording): RecordingRow {
 
   const cfg = loadConfig();
   if (!cfg.recordingsDir) throw new Error("recordingsDir not configured");
-  const folder = folderName(item.start_time, item.filename, item.id);
-  const paths = recordingPaths(cfg.recordingsDir, folder);
+  const folder = folderName(item.startTime, item.filename, item.id);
 
   db.prepare(
     `INSERT INTO recordings (
       id, filename, start_time, end_time, duration_ms, filesize_bytes, serial_number,
-      folder, audio_path, transcript_path, summary_path, metadata_path,
-      audio_downloaded_at, transcript_downloaded_at, webhook_audio_fired_at,
-      webhook_transcript_fired_at, is_trash, last_error, metadata_json,
-      user_deleted_at, user_purge_at, plaud_is_summary, summary_downloaded_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, ?, NULL, NULL, NULL, NULL, ?, NULL)`,
+      folder, audio_filename, is_trash, plaud_is_summary, plaud_is_trans
+    ) VALUES (?, ?, ?, ?, ?, 0, ?, ?, NULL, 0, 1, 1)`,
   ).run(
     item.id,
     item.filename,
-    item.start_time,
-    item.end_time,
-    item.duration,
-    item.filesize,
-    item.serial_number,
+    item.startTime,
+    item.startTime + item.durationMs,
+    item.durationMs,
+    item.serialNumber,
     folder,
-    paths.audioPath,
-    paths.transcriptJsonPath,
-    paths.summaryMdPath,
-    paths.metadataPath,
-    item.is_trash ? 1 : 0,
-    item.is_summary ? 1 : 0,
   );
 
   return rowToRecording(
@@ -112,6 +115,44 @@ export function upsertFromPlaud(item: PlaudRawRecording): RecordingRow {
       .prepare<[string], RecordingDbRow>("SELECT * FROM recordings WHERE id = ?")
       .get(item.id)!,
   );
+}
+
+/** Whether Plaud may still produce a transcript / summary worth polling for. */
+export function setPlaudAvailability(id: string, transcript: boolean, summary: boolean): void {
+  getDb()
+    .prepare("UPDATE recordings SET plaud_is_trans = ?, plaud_is_summary = ? WHERE id = ?")
+    .run(transcript ? 1 : 0, summary ? 1 : 0, id);
+}
+
+/** Record the audio basename once its real extension is known from the download URL. */
+export function setAudioFilename(id: string, audioFilename: string): void {
+  getDb().prepare("UPDATE recordings SET audio_filename = ? WHERE id = ?").run(audioFilename, id);
+}
+
+/**
+ * Ask for a recording outside the history window to be downloaded in full on
+ * the next sync. Also re-arms the transcript/summary checks. Returns the
+ * updated row, or null when it doesn't exist.
+ */
+export function requestDownload(id: string): RecordingRow | null {
+  const r = getDb()
+    .prepare(
+      `UPDATE recordings SET download_requested_at = COALESCE(download_requested_at, ?),
+         plaud_is_trans = 1, plaud_is_summary = 1, last_error = NULL
+       WHERE id = ? AND user_deleted_at IS NULL`,
+    )
+    .run(Date.now(), id);
+  return r.changes > 0 ? getRecordingById(id) : null;
+}
+
+/** Ids already in the library (including soft-deleted rows), for the discovery walk's stop rule. */
+export function knownRecordingIds(ids: string[]): Set<string> {
+  if (ids.length === 0) return new Set();
+  const placeholders = ids.map(() => "?").join(",");
+  const rows = getDb()
+    .prepare<string[], { id: string }>(`SELECT id FROM recordings WHERE id IN (${placeholders})`)
+    .all(...ids);
+  return new Set(rows.map((r) => r.id));
 }
 
 function renameRecordingFolder(row: RecordingDbRow, newFilename: string): void {
@@ -129,26 +170,29 @@ function renameRecordingFolder(row: RecordingDbRow, newFilename: string): void {
   const newAbs = path.join(cfg.recordingsDir, newFolder);
 
   if (existsSync(oldAbs)) {
-    renameSync(oldAbs, newAbs);
-    logger.info({ id: row.id, oldFolder: row.folder, newFolder }, "renamed recording folder");
+    try {
+      renameSync(oldAbs, newAbs);
+      logger.info({ id: row.id, oldFolder: row.folder, newFolder }, "renamed recording folder");
+    } catch (err) {
+      // Rename failed — most commonly a folder-name collision (rare; the 8-char
+      // id suffix usually disambiguates). Letting it throw here aborts before the
+      // DB update, so the row would re-fail on every poll. Keep the existing
+      // folder and update only the display filename so the row settles.
+      logger.warn(
+        { err, id: row.id, oldFolder: row.folder, newFolder },
+        "folder rename failed — keeping existing folder, updating filename only",
+      );
+      getDb().prepare("UPDATE recordings SET filename = ? WHERE id = ?").run(newFilename, row.id);
+      emit("recording_renamed", { recordingId: row.id });
+      return;
+    }
   }
 
-  const newPaths = recordingPaths(cfg.recordingsDir, newFolder);
+  // File paths are derived from `folder`, so moving the folder is the only
+  // DB change needed (the audio filename travels with it).
   getDb()
-    .prepare(
-      `UPDATE recordings
-         SET filename = ?, folder = ?, audio_path = ?, transcript_path = ?, summary_path = ?, metadata_path = ?
-       WHERE id = ?`,
-    )
-    .run(
-      newFilename,
-      newFolder,
-      newPaths.audioPath,
-      newPaths.transcriptJsonPath,
-      newPaths.summaryMdPath,
-      newPaths.metadataPath,
-      row.id,
-    );
+    .prepare("UPDATE recordings SET filename = ?, folder = ? WHERE id = ?")
+    .run(newFilename, newFolder, row.id);
   emit("recording_renamed", { recordingId: row.id });
 }
 
@@ -176,9 +220,67 @@ export function markSummaryDownloaded(id: string): void {
     .run(Date.now(), id);
 }
 
-export function markWebhookFired(id: string, event: "audio_ready" | "transcript_ready"): void {
-  const col = event === "audio_ready" ? "webhook_audio_fired_at" : "webhook_transcript_fired_at";
-  getDb().prepare(`UPDATE recordings SET ${col} = ? WHERE id = ?`).run(Date.now(), id);
+/**
+ * Resync should refresh transcript/summary artifacts without forcing audio redownload.
+ * Also clears any local display-name override — a resync re-pulls from
+ * Plaud, so Plaud's filename becomes authoritative again.
+ */
+export function resetDownloadStateForResync(id: string): void {
+  getDb()
+    .prepare(
+      "UPDATE recordings SET transcript_downloaded_at = NULL, summary_downloaded_at = NULL, last_error = NULL, display_name = NULL WHERE id = ?",
+    )
+    .run(id);
+}
+
+/** Set (or clear, with `null`) a local title override. Cleared automatically on the next resync. */
+export function setRecordingDisplayName(id: string, displayName: string | null): RecordingRow | null {
+  const trimmed = displayName?.trim();
+  const value = trimmed && trimmed.length > 0 ? trimmed.slice(0, 300) : null;
+  getDb().prepare("UPDATE recordings SET display_name = ? WHERE id = ?").run(value, id);
+  return getRecordingById(id);
+}
+
+type WebhookReadyEvent = "audio_ready" | "transcript_ready";
+
+/** Column prefix shared by `<p>_downloaded_at` and `webhook_<p>_*` for an event. */
+function webhookColumnPrefix(event: WebhookReadyEvent): "audio" | "transcript" {
+  return event === "audio_ready" ? "audio" : "transcript";
+}
+
+/** Marks a delivery confirmed and clears its re-delivery back-off. */
+export function markWebhookFired(id: string, event: WebhookReadyEvent): void {
+  const p = webhookColumnPrefix(event);
+  getDb()
+    .prepare(
+      `UPDATE recordings SET webhook_${p}_fired_at = ?, webhook_${p}_attempts = 0, webhook_${p}_next_at = NULL WHERE id = ?`,
+    )
+    .run(Date.now(), id);
+}
+
+/** Back-off before re-delivery attempt number `attempts + 1`: BASE × 3^(attempts-1), capped. */
+export function webhookRedriveDelayMs(attempts: number): number {
+  return Math.min(WEBHOOK_REDRIVE_BASE_DELAY_MS * 3 ** Math.max(0, attempts - 1), WEBHOOK_REDRIVE_MAX_DELAY_MS);
+}
+
+/**
+ * Records a failed delivery: bumps the attempt count and schedules the next
+ * automatic re-delivery. Once the count reaches WEBHOOK_REDRIVE_MAX_ATTEMPTS,
+ * Phase 2b stops picking the row up (manual Redeliver still works).
+ */
+export function recordWebhookFailure(id: string, event: WebhookReadyEvent, now = Date.now()): void {
+  const p = webhookColumnPrefix(event);
+  const db = getDb();
+  const row = db
+    .prepare<[string], { attempts: number }>(`SELECT webhook_${p}_attempts AS attempts FROM recordings WHERE id = ?`)
+    .get(id);
+  if (!row) return;
+  const attempts = row.attempts + 1;
+  db.prepare(`UPDATE recordings SET webhook_${p}_attempts = ?, webhook_${p}_next_at = ? WHERE id = ?`).run(
+    attempts,
+    now + webhookRedriveDelayMs(attempts),
+    id,
+  );
 }
 
 export function recordError(id: string, message: string): void {
@@ -191,63 +293,65 @@ export function clearError(id: string): void {
   getDb().prepare("UPDATE recordings SET last_error = NULL WHERE id = ?").run(id);
 }
 
+const SORT_COLUMNS: Record<RecordingsSort, string> = {
+  date_desc: "start_time DESC",
+  date_asc: "start_time ASC",
+  duration_desc: "duration_ms DESC",
+  duration_asc: "duration_ms ASC",
+  size_desc: "filesize_bytes DESC",
+  size_asc: "filesize_bytes ASC",
+};
+
 export function listRecordingRows(
-  opts: { limit?: number; offset?: number; search?: string; includeInactive?: boolean } = {},
+  opts: {
+    limit?: number;
+    offset?: number;
+    search?: string;
+    includeInactive?: boolean;
+    from?: number;
+    to?: number;
+    sort?: RecordingsSort;
+    starred?: boolean;
+  } = {},
 ): { total: number; totalBytes: number; items: RecordingRow[] } {
   const db = getDb();
-  const limit = Math.min(opts.limit ?? 100, 500);
+  const limit = Math.min(opts.limit ?? 100, RECORDINGS_LIST_MAX_LIMIT);
   const offset = Math.max(opts.offset ?? 0, 0);
   const search = opts.search?.trim();
   const activeOnly = !opts.includeInactive;
+  const orderBy = SORT_COLUMNS[opts.sort ?? "date_desc"] ?? SORT_COLUMNS.date_desc;
 
-  let aggRow: { c: number; b: number } | undefined;
-  let rows: RecordingDbRow[];
+  const conditions: string[] = [];
+  const params: (string | number)[] = [];
+
+  if (activeOnly) conditions.push(mainListWhereSql());
   if (search) {
+    conditions.push("(filename LIKE ? OR transcript_text LIKE ?)");
     const like = `%${search}%`;
-    const ml = mainListWhereSql();
-    if (activeOnly) {
-      aggRow = db
-        .prepare<[string, string], { c: number; b: number }>(
-          `SELECT COUNT(*) AS c, COALESCE(SUM(filesize_bytes), 0) AS b FROM recordings WHERE (${ml}) AND (filename LIKE ? OR transcript_text LIKE ?)`,
-        )
-        .get(like, like);
-      rows = db
-        .prepare<[string, string, number, number], RecordingDbRow>(
-          `SELECT * FROM recordings WHERE (${ml}) AND (filename LIKE ? OR transcript_text LIKE ?) ORDER BY start_time DESC LIMIT ? OFFSET ?`,
-        )
-        .all(like, like, limit, offset);
-    } else {
-      aggRow = db
-        .prepare<[string, string], { c: number; b: number }>(
-          "SELECT COUNT(*) AS c, COALESCE(SUM(filesize_bytes), 0) AS b FROM recordings WHERE filename LIKE ? OR transcript_text LIKE ?",
-        )
-        .get(like, like);
-      rows = db
-        .prepare<[string, string, number, number], RecordingDbRow>(
-          "SELECT * FROM recordings WHERE filename LIKE ? OR transcript_text LIKE ? ORDER BY start_time DESC LIMIT ? OFFSET ?",
-        )
-        .all(like, like, limit, offset);
-    }
-  } else if (activeOnly) {
-    const ml = mainListWhereSql();
-    aggRow = db
-      .prepare<[], { c: number; b: number }>(
-        `SELECT COUNT(*) AS c, COALESCE(SUM(filesize_bytes), 0) AS b FROM recordings WHERE ${ml}`,
-      )
-      .get();
-    rows = db
-      .prepare<[number, number], RecordingDbRow>(
-        `SELECT * FROM recordings WHERE ${ml} ORDER BY start_time DESC LIMIT ? OFFSET ?`,
-      )
-      .all(limit, offset);
-  } else {
-    aggRow = db.prepare<[], { c: number; b: number }>("SELECT COUNT(*) AS c, COALESCE(SUM(filesize_bytes), 0) AS b FROM recordings").get();
-    rows = db
-      .prepare<[number, number], RecordingDbRow>(
-        "SELECT * FROM recordings ORDER BY start_time DESC LIMIT ? OFFSET ?",
-      )
-      .all(limit, offset);
+    params.push(like, like);
   }
+  if (opts.from != null) {
+    conditions.push("start_time >= ?");
+    params.push(opts.from);
+  }
+  if (opts.to != null) {
+    conditions.push("start_time <= ?");
+    params.push(opts.to);
+  }
+  if (opts.starred) {
+    conditions.push("is_starred = 1");
+  }
+
+  const whereSql = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
+
+  const aggRow = db
+    .prepare(`SELECT COUNT(*) AS c, COALESCE(SUM(filesize_bytes), 0) AS b FROM recordings ${whereSql}`)
+    .get(...params) as { c: number; b: number } | undefined;
+
+  const rows = db
+    .prepare(`SELECT * FROM recordings ${whereSql} ORDER BY ${orderBy} LIMIT ? OFFSET ?`)
+    .all(...params, limit, offset) as RecordingDbRow[];
+
   return {
     total: aggRow?.c ?? 0,
     totalBytes: aggRow?.b ?? 0,
@@ -259,7 +363,7 @@ export function listSoftDeletedRows(
   opts: { limit?: number; offset?: number } = {},
 ): { total: number; totalBytes: number; items: RecordingRow[] } {
   const db = getDb();
-  const limit = Math.min(opts.limit ?? 100, 500);
+  const limit = Math.min(opts.limit ?? 100, RECORDINGS_LIST_MAX_LIMIT);
   const offset = Math.max(opts.offset ?? 0, 0);
   const aggRow = db
     .prepare<[], { c: number; b: number }>(
@@ -361,7 +465,7 @@ export function countPendingTranscripts(): number {
   const row = getDb()
     .prepare<[], { c: number }>(
       `SELECT COUNT(*) AS c FROM recordings WHERE audio_downloaded_at IS NOT NULL AND transcript_downloaded_at IS NULL
-       AND user_deleted_at IS NULL AND is_trash = 0`,
+       AND plaud_is_trans = 1 AND user_deleted_at IS NULL`,
     )
     .get();
   return row?.c ?? 0;
@@ -371,7 +475,7 @@ export function countPendingSummaries(): number {
   const row = getDb()
     .prepare<[], { c: number }>(
       `SELECT COUNT(*) AS c FROM recordings WHERE audio_downloaded_at IS NOT NULL AND transcript_downloaded_at IS NOT NULL
-       AND summary_downloaded_at IS NULL AND plaud_is_summary = 1 AND user_deleted_at IS NULL AND is_trash = 0`,
+       AND summary_downloaded_at IS NULL AND plaud_is_summary = 1 AND user_deleted_at IS NULL`,
     )
     .get();
   return row?.c ?? 0;
@@ -390,55 +494,69 @@ export function countErrorsLast24h(): number {
 export function findRecordingsNeedingAssets(): RecordingRow[] {
   const w = assetWorkWhereSql();
   const rows = getDb()
-    .prepare<[], RecordingDbRow>(`SELECT * FROM recordings WHERE ${w} ORDER BY start_time DESC`)
-    .all();
+    .prepare<{ windowStart: number }, RecordingDbRow>(`SELECT * FROM recordings WHERE ${w} ORDER BY start_time DESC`)
+    .all({ windowStart: historyWindowStart(loadConfig()) });
   return rows.map(rowToRecording);
 }
 
-/** Throttled Plaud-trash rows to check for transcript/summary (does not drive pending counts). */
-export const PLAUD_TRASH_ASSET_PROBE_INTERVAL_MS = 6 * 60 * 60 * 1000;
-/** Max trash rows probed per scheduled poll (Phase 3). */
-export const PLAUD_TRASH_ASSET_PROBE_SCHEDULED_LIMIT = 25;
-/** Sync Now: higher than scheduled poll, but bounded so one manual sync cannot fan out without limit. */
-export const PLAUD_TRASH_ASSET_PROBE_MANUAL_SYNC_LIMIT = 100;
+/** SQL predicate: this row's `p` webhook is due for automatic re-delivery. */
+function webhookDueSql(p: "audio" | "transcript"): string {
+  return `(${p}_downloaded_at IS NOT NULL AND ${p}_downloaded_at >= @cutoff
+           AND webhook_${p}_fired_at IS NULL
+           AND webhook_${p}_attempts < @maxAttempts
+           AND (webhook_${p}_next_at IS NULL OR webhook_${p}_next_at <= @now))`;
+}
 
-export function findPlaudTrashAssetProbeCandidates(probeOlderThan: number, limit: number): RecordingRow[] {
-  if (!loadConfig().importPlaudDeleted) return [];
+/** JS mirror of `webhookDueSql`, used to split a matched row into its due events. */
+function isWebhookDue(
+  row: RecordingDbRow,
+  p: "audio" | "transcript",
+  opts: { cutoff: number; now: number },
+): boolean {
+  const downloadedAt = p === "audio" ? row.audio_downloaded_at : row.transcript_downloaded_at;
+  const firedAt = p === "audio" ? row.webhook_audio_fired_at : row.webhook_transcript_fired_at;
+  const attempts = p === "audio" ? row.webhook_audio_attempts : row.webhook_transcript_attempts;
+  const nextAt = p === "audio" ? row.webhook_audio_next_at : row.webhook_transcript_next_at;
+  return (
+    downloadedAt != null &&
+    downloadedAt >= opts.cutoff &&
+    firedAt == null &&
+    attempts < WEBHOOK_REDRIVE_MAX_ATTEMPTS &&
+    (nextAt == null || nextAt <= opts.now)
+  );
+}
+
+/**
+ * Deliveries due for automatic re-delivery (poller Phase 2b): an asset that was
+ * downloaded at or after `cutoff` (when the webhook was enabled), has never
+ * been confirmed delivered, is under the attempt cap, and is past its back-off.
+ * Mirrors the download path's fire semantics: audio_ready for any downloaded
+ * audio, transcript_ready for any downloaded transcript. At most `limit` events.
+ */
+export function findRecordingsNeedingWebhook(opts: {
+  cutoff: number;
+  now: number;
+  limit: number;
+}): {
+  row: RecordingRow;
+  event: WebhookReadyEvent;
+}[] {
   const rows = getDb()
-    .prepare<[number, number], RecordingDbRow>(
+    .prepare<{ cutoff: number; now: number; maxAttempts: number; limit: number }, RecordingDbRow>(
       `SELECT * FROM recordings
        WHERE user_deleted_at IS NULL
-         AND is_trash = 1
-         AND audio_downloaded_at IS NOT NULL
-         AND (
-           transcript_downloaded_at IS NULL
-           OR (summary_downloaded_at IS NULL AND plaud_is_summary = 1)
-         )
-         AND (trash_asset_probe_at IS NULL OR trash_asset_probe_at < ?)
-       ORDER BY trash_asset_probe_at ASC, start_time DESC
-       LIMIT ?`,
+         AND (${webhookDueSql("audio")} OR ${webhookDueSql("transcript")})
+       ORDER BY start_time DESC
+       LIMIT @limit`,
     )
-    .all(probeOlderThan, limit);
-  return rows.map(rowToRecording);
-}
-
-export function markTrashAssetProbed(id: string): void {
-  getDb().prepare("UPDATE recordings SET trash_asset_probe_at = ? WHERE id = ?").run(Date.now(), id);
-}
-
-/** Clears probe timers so the next Phase-3 pass can consider all eligible Plaud-trash rows (e.g. after Sync Now). */
-export function resetPlaudTrashAssetProbeTimestamps(): number {
-  const r = getDb()
-    .prepare(
-      `UPDATE recordings SET trash_asset_probe_at = NULL
-       WHERE user_deleted_at IS NULL
-         AND is_trash = 1
-         AND audio_downloaded_at IS NOT NULL
-         AND (
-           transcript_downloaded_at IS NULL
-           OR (summary_downloaded_at IS NULL AND plaud_is_summary = 1)
-         )`,
-    )
-    .run();
-  return r.changes;
+    .all({ cutoff: opts.cutoff, now: opts.now, maxAttempts: WEBHOOK_REDRIVE_MAX_ATTEMPTS, limit: opts.limit });
+  const out: { row: RecordingRow; event: WebhookReadyEvent }[] = [];
+  for (const dbRow of rows) {
+    const row = rowToRecording(dbRow);
+    if (isWebhookDue(dbRow, "audio", opts)) out.push({ row, event: "audio_ready" });
+    if (isWebhookDue(dbRow, "transcript", opts)) {
+      out.push({ row, event: "transcript_ready" });
+    }
+  }
+  return out.slice(0, opts.limit);
 }

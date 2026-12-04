@@ -2,20 +2,20 @@
 # applaud installer
 #
 # Usage:
-#   curl -fsSL https://raw.githubusercontent.com/rsteckler/applaud/v0.5.10/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/TimHayward/applaud/v0.5.12/install.sh | sh
 #
 # What it does:
 #   1. Installs pnpm (via the official installer) if not already present.
-#   2. Ensures Node.js >= 20 is available (installs via pnpm if missing).
+#   2. Ensures Node.js >= 22 is available (installs via pnpm if missing).
 #   3. Clones the applaud repo into ./applaud (or $APPLAUD_DIR).
 #   4. Runs `pnpm install` and `pnpm build`.
 #   5. Prints the commands to start applaud.
 set -eu
 
-REPO_URL="${APPLAUD_REPO:-https://github.com/rsteckler/applaud.git}"
-REPO_REF="${APPLAUD_REF:-v0.5.10}"
+REPO_URL="${APPLAUD_REPO:-https://github.com/TimHayward/applaud.git}"
+REPO_REF="${APPLAUD_REF:-v0.5.12}"
 INSTALL_DIR="${APPLAUD_DIR:-$PWD/applaud}"
-MIN_NODE_MAJOR=20
+MIN_NODE_MAJOR=22
 
 say() { printf '\033[1;36m==>\033[0m %s\n' "$*"; }
 warn() { printf '\033[1;33m[!]\033[0m %s\n' "$*" >&2; }
@@ -36,7 +36,7 @@ detect_os() {
 }
 
 ensure_xcode_cli() {
-  # Native modules (better-sqlite3, classic-level) need a C compiler.
+  # Native modules (better-sqlite3) need a C compiler.
   # On macOS this comes from the Xcode Command Line Tools.
   if [ "$(detect_os)" != "macos" ]; then return; fi
   if xcode-select -p >/dev/null 2>&1; then

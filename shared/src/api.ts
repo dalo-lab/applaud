@@ -1,34 +1,38 @@
 import type { AppConfig } from "./config.js";
 import type { RecordingRow, RecordingDetail } from "./recording.js";
 
-export interface AuthDetectResponse {
-  found: boolean;
-  token?: string;
-  profile?: string;
-  browser?: string;
-  email?: string;
-  error?: string;
+/** `POST /api/auth/plaud/start`: where to send the browser to sign in to Plaud. */
+export interface AuthStartResponse {
+  authorizeUrl: string;
+  /** The address Plaud will send the browser back to after sign-in. */
+  redirectUri: string;
 }
 
-export interface AuthWatchStartResponse {
-  watchId: string;
+/** `GET /api/auth/status`. Expiries are seconds since epoch. */
+export interface AuthStatusResponse {
+  connected: boolean;
+  /** When this session was established (epoch ms); changes on every sign-in. */
+  connectedAt: number | null;
+  email: string | null;
+  accessTokenExp: number | null;
+  refreshTokenExp: number | null;
 }
 
-export type AuthWatchEvent =
-  | { type: "waiting"; elapsedMs: number }
-  | { type: "found"; token: string; profile: string; browser: string; email?: string }
-  | { type: "timeout" }
-  | { type: "error"; message: string };
-
-export interface AuthManualRequest {
-  token: string;
-}
-
-export interface AuthValidateResponse {
+export interface AuthCompleteResponse {
   ok: boolean;
-  email?: string;
-  exp?: number;
+  email?: string | null;
   error?: string;
+}
+
+/**
+ * `GET /api/auth/ticket`: a short-lived signed credential for requests that
+ * can't send the bearer header (media links, `EventSource`), passed as
+ * `?ticket=`. Both fields are null when no LAN token is configured.
+ */
+export interface TicketResponse {
+  ticket: string | null;
+  /** Expiry, epoch ms. */
+  expiresAt: number | null;
 }
 
 export interface SetupStatusResponse {
@@ -37,12 +41,21 @@ export interface SetupStatusResponse {
   hasRecordingsDir: boolean;
 }
 
+export type RecordingsSort =
+  | "date_desc"
+  | "date_asc"
+  | "duration_desc"
+  | "duration_asc"
+  | "size_desc"
+  | "size_asc";
+
 export interface RecordingsListQuery {
   limit?: number;
   offset?: number;
   search?: string;
   from?: number;
   to?: number;
+  sort?: RecordingsSort;
 }
 
 export interface RecordingsListResponse {
@@ -53,6 +66,15 @@ export interface RecordingsListResponse {
 
 export interface RecordingDetailResponse {
   recording: RecordingDetail;
+}
+
+export interface RenameRecordingRequest {
+  /** New title, or `null` to clear the override and revert to Plaud's filename. */
+  displayName: string | null;
+}
+
+export interface RenameRecordingResponse {
+  recording: RecordingRow;
 }
 
 export interface SyncStatusResponse {
@@ -84,6 +106,34 @@ export interface ConfigResponse {
   config: AppConfig;
 }
 
+export interface WebhookLogEntry {
+  id: number;
+  recordingId: string | null;
+  recordingFilename: string | null;
+  event: string;
+  url: string;
+  statusCode: number | null;
+  responseSnippet: string | null;
+  firedAt: number;
+  durationMs: number | null;
+  error: string | null;
+}
+
+export interface WebhookLogResponse {
+  total: number;
+  items: WebhookLogEntry[];
+}
+
+export interface WebhookRedeliverRequest {
+  recordingId: string;
+  event: "audio_ready" | "transcript_ready";
+}
+
+export interface WebhookRedeliverResponse {
+  ok: boolean;
+  error?: string;
+}
+
 export interface WebhookTestRequest {
   url: string;
 }
@@ -98,6 +148,11 @@ export interface WebhookTestResponse {
 
 export interface RecordingsDirValidateRequest {
   path: string;
+  /**
+   * Create the directory if it's missing. Off by default — the server only
+   * creates a single leaf under an existing parent, and only when asked.
+   */
+  create?: boolean;
 }
 
 export interface RecordingsDirValidateResponse {

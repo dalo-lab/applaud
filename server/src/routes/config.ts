@@ -3,6 +3,7 @@ import { z } from "zod";
 import {
   existsSync,
   mkdirSync,
+  statSync,
   accessSync,
   constants,
   statfsSync,
@@ -12,19 +13,53 @@ import { loadConfig, updateConfig } from "../config.js";
 import { testWebhook } from "../webhook/post.js";
 import { poller } from "../sync/poller.js";
 import { clearSyncIgnore } from "../sync/state.js";
-import { redactConfig, mergeWebhookSecret } from "./config-helpers.js";
+import { redactConfig, mergeWebhookSecret, SECRET_REDACTED } from "./config-helpers.js";
+import { LAN_TOKEN_MIN_LENGTH, RATE_LIMIT_SENSITIVE_MAX, RATE_LIMIT_WINDOW_MS } from "../constants.js";
+import { createRateLimiter } from "../security/rate-limit.js";
 
 export const configRouter = Router();
+
+/**
+ * These two routes reach out of the process on caller-supplied input — one
+ * makes an outbound HTTP request, the other touches the filesystem — so they
+ * get a much tighter cap than ordinary API traffic.
+ */
+const sensitiveLimiter = createRateLimiter({
+  windowMs: RATE_LIMIT_WINDOW_MS,
+  max: RATE_LIMIT_SENSITIVE_MAX,
+  message: "too many requests — slow down",
+});
 
 configRouter.get("/", (_req, res) => {
   res.json({ config: redactConfig(loadConfig()) });
 });
 
+/** Webhook targets are fetched by the server — keep them to http(s). */
+const HttpUrl = z
+  .string()
+  .url()
+  // zod still runs refinements after `.url()` fails, so `new URL` must not be
+  // allowed to throw (it would escape safeParse as a 500 instead of a 400, and
+  // break the `.or(z.literal(""))` fallbacks below).
+  .refine((v) => URL.canParse(v) && /^https?:$/.test(new URL(v).protocol), {
+    message: "URL must use http or https",
+  });
+
+/**
+ * A `lanToken` is the only thing standing between a LAN-exposed instance and
+ * every recording on it, so reject values short enough to guess. The redaction
+ * sentinel (preserve) and "" (clear) stay valid — see `mergeWebhookSecret`.
+ */
+const LanToken = z.string().refine(
+  (v) => v === "" || v === SECRET_REDACTED || v.length >= LAN_TOKEN_MIN_LENGTH,
+  { message: `LAN token must be at least ${LAN_TOKEN_MIN_LENGTH} characters` },
+);
+
 const PatchSchema = z.object({
-  recordingsDir: z.string().min(1).optional(),
+  recordingsDir: z.string().min(1).max(4096).optional(),
   webhook: z
     .object({
-      url: z.string().url().or(z.literal("")),
+      url: HttpUrl.or(z.literal("")),
       enabled: z.boolean().optional(),
       secret: z.string().optional(),
     })
@@ -37,7 +72,11 @@ const PatchSchema = z.object({
       port: z.number().int().min(1).max(65535),
     })
     .optional(),
-  importPlaudDeleted: z.boolean().optional(),
+  /** Days of history before install to download in full (0–3650). */
+  historyDays: z.number().int().min(0).max(3650).optional(),
+  lanToken: LanToken.optional(),
+  /** "" or null clears it (webhook URLs fall back to the bind address). */
+  publicBaseUrl: HttpUrl.or(z.literal("")).nullable().optional(),
 });
 
 configRouter.post("/", (req, res) => {
@@ -48,42 +87,84 @@ configRouter.post("/", (req, res) => {
   }
   const patch = parsed.data;
   const prev = loadConfig();
-  const prevImportPlaudDeleted = prev.importPlaudDeleted;
   const mergedSecret = patch.webhook
     ? mergeWebhookSecret(prev.webhook?.secret, patch.webhook.secret)
     : undefined;
+  // Same redact/preserve/clear truth table as the webhook secret applies here.
+  const mergedLanToken =
+    patch.lanToken !== undefined ? mergeWebhookSecret(prev.lanToken ?? undefined, patch.lanToken) : undefined;
+  const webhookEnabled = patch.webhook
+    ? (patch.webhook.enabled ?? patch.webhook.url.length > 0)
+    : false;
+  // Stamp when the webhook goes from off/unconfigured to active, so automatic
+  // re-delivery doesn't replay every recording downloaded before it existed.
+  // Staying active (e.g. a URL or secret edit) keeps the original stamp.
+  const prevWebhookActive = Boolean(prev.webhook?.enabled && prev.webhook.url);
+  const webhookEnabledAt =
+    patch.webhook && webhookEnabled && patch.webhook.url.length > 0
+      ? prevWebhookActive
+        ? prev.webhook?.enabledAt
+        : Date.now()
+      : undefined;
   const normalized = {
     ...patch,
     webhook: patch.webhook
       ? {
           url: patch.webhook.url,
-          enabled: patch.webhook.enabled ?? patch.webhook.url.length > 0,
+          enabled: webhookEnabled,
           ...(mergedSecret ? { secret: mergedSecret } : {}),
+          ...(webhookEnabledAt !== undefined ? { enabledAt: webhookEnabledAt } : {}),
         }
       : patch.webhook,
+    ...(patch.lanToken !== undefined ? { lanToken: mergedLanToken ?? null } : {}),
+    ...(patch.publicBaseUrl !== undefined
+      ? { publicBaseUrl: patch.publicBaseUrl ? patch.publicBaseUrl.replace(/\/+$/, "") : null }
+      : {}),
   };
   const next = updateConfig(normalized);
-  if (patch.importPlaudDeleted === true && !prevImportPlaudDeleted) {
+  // A wider window brings older recordings into scope: fetch them now.
+  if (patch.historyDays !== undefined && patch.historyDays > prev.historyDays && next.setupComplete) {
     void poller.trigger();
   }
-  res.json({ config: redactConfig(next) });
+  // Poll interval takes effect immediately by rescheduling the running timer.
+  if (
+    patch.pollIntervalMinutes !== undefined &&
+    patch.pollIntervalMinutes !== prev.pollIntervalMinutes
+  ) {
+    poller.restart();
+  }
+  // Bind host/port can't be safely re-bound on a live HTTP server from here —
+  // flag that a restart is needed instead of silently ignoring the change.
+  const restartRequired =
+    patch.bind !== undefined &&
+    (patch.bind.host !== prev.bind.host || patch.bind.port !== prev.bind.port);
+  res.json({ config: redactConfig(next), ...(restartRequired ? { restartRequired: true } : {}) });
 });
 
-const TestWebhookSchema = z.object({ url: z.string().url() });
+const TestWebhookSchema = z.object({ url: HttpUrl });
 
-configRouter.post("/test-webhook", async (req, res) => {
+configRouter.post("/test-webhook", sensitiveLimiter, async (req, res) => {
   const parsed = TestWebhookSchema.safeParse(req.body);
   if (!parsed.success) {
-    res.status(400).json({ ok: false, error: "invalid URL" });
+    res.status(400).json({ ok: false, error: "invalid URL — must be an http(s) URL" });
     return;
   }
   const result = await testWebhook(parsed.data.url);
   res.json(result);
 });
 
-const ValidateDirSchema = z.object({ path: z.string().min(1) });
+const ValidateDirSchema = z.object({
+  path: z.string().min(1).max(4096),
+  /**
+   * Opt-in creation. Without this the route is a pure read-only probe; with it
+   * it creates a single leaf directory under an existing parent (never
+   * `recursive`), so it can't be used to scaffold arbitrary directory trees
+   * anywhere the process can write.
+   */
+  create: z.boolean().optional(),
+});
 
-configRouter.post("/validate-recordings-dir", (req, res) => {
+configRouter.post("/validate-recordings-dir", sensitiveLimiter, (req, res) => {
   const parsed = ValidateDirSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ ok: false, error: "invalid body" });
@@ -91,17 +172,37 @@ configRouter.post("/validate-recordings-dir", (req, res) => {
   }
   const p = path.resolve(parsed.data.path);
   try {
-    const exists = existsSync(p);
+    let exists = existsSync(p);
+    if (exists && !statSync(p).isDirectory()) {
+      res.json({ ok: false, absolutePath: p, exists: true, error: "path is not a directory" });
+      return;
+    }
     if (!exists) {
-      try {
-        mkdirSync(p, { recursive: true });
-      } catch (err) {
+      if (!parsed.data.create) {
         res.json({
           ok: false,
           absolutePath: p,
           exists: false,
-          error: `cannot create: ${err instanceof Error ? err.message : String(err)}`,
+          error: "directory does not exist",
         });
+        return;
+      }
+      const parent = path.dirname(p);
+      if (parent === p || !existsSync(parent)) {
+        res.json({
+          ok: false,
+          absolutePath: p,
+          exists: false,
+          error: "parent directory does not exist — create it first, or pick an existing folder",
+        });
+        return;
+      }
+      try {
+        mkdirSync(p);
+        exists = true;
+      } catch (err) {
+        const code = err instanceof Error && "code" in err ? String(err.code) : "unknown";
+        res.json({ ok: false, absolutePath: p, exists: false, error: `cannot create (${code})` });
         return;
       }
     }
@@ -120,7 +221,8 @@ configRouter.post("/validate-recordings-dir", (req, res) => {
     }
     res.json({ ok: true, absolutePath: p, exists: true, writable: true, freeBytes });
   } catch (err) {
-    res.json({ ok: false, error: err instanceof Error ? err.message : String(err) });
+    const code = err instanceof Error && "code" in err ? String(err.code) : "unknown";
+    res.json({ ok: false, absolutePath: p, error: `cannot inspect path (${code})` });
   }
 });
 
@@ -147,7 +249,8 @@ configRouter.post("/complete-setup", (req, res) => {
     res.status(400).json({ error: "recordingsDir not set" });
     return;
   }
-  updateConfig({ setupComplete: true });
+  // The history window is anchored on the moment sync is first set up.
+  updateConfig({ setupComplete: true, installedAt: cfg.installedAt ?? Date.now() });
   poller.start();
   res.json({ ok: true });
 });

@@ -8,13 +8,20 @@ const baseConfig: AppConfig = {
   token: null,
   tokenExp: null,
   tokenEmail: null,
-  plaudRegion: null,
+  refreshToken: null,
+  refreshTokenExp: null,
+  plaudClientId: null,
+  plaudRedirectUri: null,
+  plaudConnectedAt: null,
+  historyDays: 30,
+  installedAt: null,
+  libraryIndexedAt: null,
   recordingsDir: "/tmp/recordings",
   webhook: null,
   pollIntervalMinutes: 10,
   bind: { host: "127.0.0.1", port: 44471 },
+  publicBaseUrl: null,
   lanToken: null,
-  importPlaudDeleted: false,
 };
 
 describe("redactConfig", () => {
@@ -26,6 +33,11 @@ describe("redactConfig", () => {
   it("leaves a null token alone (no redaction sentinel for absence)", () => {
     const out = redactConfig({ ...baseConfig, token: null });
     expect(out.token).toBeNull();
+  });
+
+  it("redacts the Plaud refresh token when set, leaves it null when absent", () => {
+    expect(redactConfig({ ...baseConfig, refreshToken: "eyJ.rt" }).refreshToken).toBe(SECRET_REDACTED);
+    expect(redactConfig({ ...baseConfig, refreshToken: null }).refreshToken).toBeNull();
   });
 
   it("redacts webhook.secret when set", () => {
@@ -50,6 +62,16 @@ describe("redactConfig", () => {
   it("preserves a null webhook", () => {
     const out = redactConfig({ ...baseConfig, webhook: null });
     expect(out.webhook).toBeNull();
+  });
+
+  it("redacts a non-null lanToken", () => {
+    const out = redactConfig({ ...baseConfig, lanToken: "real-lan-token" });
+    expect(out.lanToken).toBe(SECRET_REDACTED);
+  });
+
+  it("leaves a null lanToken alone", () => {
+    const out = redactConfig({ ...baseConfig, lanToken: null });
+    expect(out.lanToken).toBeNull();
   });
 
   it("does not mutate the input", () => {

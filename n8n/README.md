@@ -2,6 +2,11 @@
 
 Importable [n8n](https://n8n.io) workflows that consume Applaud webhook events.
 
+| File | What it does |
+| --- | --- |
+| `applaud-transcript-email.json` | Summarize new transcripts with Claude and email the result |
+| `file-organisation.json` | Mirror each recording's files to an FTP server |
+
 ## applaud-transcript-email.json
 
 Receives the Applaud webhook, filters for `transcript_ready` events, summarizes the transcript with Claude, and emails the result.
@@ -61,3 +66,24 @@ Applaud posts JSON with this shape (see `shared/src/recording.ts`):
 ```
 
 The `applaud.test` button on the Settings page posts a fully-populated sample of the above (with `test: true` and an `x-applaud-test: 1` header) so n8n's field mapper sees every key up front.
+
+## file-organisation.json
+
+Receives the Applaud webhook and mirrors the recording's files (audio, transcript, summary, and any extra assets) to an FTP server, organised into per-recording folders.
+
+```
+Webhook → Config → Drop Audio Only → Format Outputs → Get Files (HTTP) → Rewrite URLs → FTP upload
+```
+
+### Import
+
+1. In n8n: **Workflows → Import from File** → pick `file-organisation.json`.
+2. Open the **Config** node and set your destination base path and any naming options.
+3. Assign an **FTP credential** to the FTP nodes (host, user, password/key).
+4. **Activate** the workflow and copy the production webhook URL from the Webhook node.
+5. In Applaud → **Settings → Webhook**, paste the URL and hit **Test**.
+
+Notes:
+
+- The workflow downloads each file over HTTP from the `http_urls` in the payload, so n8n must be able to reach your Applaud instance. Set **Settings → Webhook Outbound → Public URL** in Applaud to an address n8n can reach (e.g. `http://192.168.1.20:44471`) and the URLs arrive ready to use — the **Rewrite URLs** node then has nothing to rewrite. If you've set a LAN access token, each URL already carries a signed, read-only `?ticket=` for that recording, so there's no need to put the token in n8n. (Older setups that rewrite `127.0.0.1` and append `?token=<your token>` keep working; that form is deprecated.)
+- `audio_ready` events are filtered out (**Drop Audio Only**) so files are uploaded once, when the transcript is complete.
